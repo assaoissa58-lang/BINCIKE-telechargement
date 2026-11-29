@@ -1,0 +1,36 @@
+name: Publier une version de BINCIKE
+# Quand un APK validé est déposé dans publier/ (depuis le dépôt privé), cette automatisation le publie dans
+# Releases (BINCIKE.apk + version.json, lue par l'application pour proposer la mise à jour), puis efface le dépôt
+# déposé de l'historique pour que ce dépôt reste léger.
+on:
+  push:
+    branches: [main]
+    paths: ["publier/**"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  publier:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f publier/version.json ] || [ ! -f publier/BINCIKE.apk ]; then echo "Rien à publier"; exit 0; fi
+          V=$(python3 -c "import json;print(json.load(open('publier/version.json'))['version'])")
+          S=$(python3 -c "import json;print(json.load(open('publier/version.json'))['sha256'])")
+          echo "$S  publier/BINCIKE.apk" | sha256sum -c -
+          N=$(python3 -c "import json;print(json.load(open('publier/version.json')).get('notes',''))")
+          gh release delete "android-v$V" -y --cleanup-tag 2>/dev/null || true
+          gh release create "android-v$V" publier/BINCIKE.apk publier/version.json --latest \
+            --title "BINCIKE $V pour Android" \
+            --notes "Téléchargez BINCIKE.apk et ouvrez-le sur le téléphone (Android 7 ou plus). $N"
+      - name: Nettoyage (le dépôt garde seulement le README et cette automatisation)
+        run: |
+          git config user.name "BINCIKE" && git config user.email "bincike@users.noreply.github.com"
+          git checkout --orphan propre
+          git rm -rq --cached publier && rm -rf publier
+          git commit -qm "Dépôt de téléchargement de BINCIKE (les APK sont dans Releases)"
+          git push -f origin propre:main
