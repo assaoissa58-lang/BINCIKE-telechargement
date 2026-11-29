@@ -1,0 +1,1 @@
+{"version": "3.1.4-a1", "code": 3010401, "apk": "BINCIKE.apk", "taille": 70544803, "sha256": "83c69debca99ed6141d3a48e4ff3b47a50ae8967407cc33d9cb3416663eb00be", "notes": "Version 3.1.4 : correction d'un contrôle qui échouait à tort sur les PC où WSL est installé ; installateur Windows fabriqué et testé sur un vrai Windows. "}
