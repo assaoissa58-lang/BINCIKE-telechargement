@@ -1,12 +1,24 @@
 name: Publier une version de BINCIKE
-# Quand un APK validé est déposé dans publier/ (depuis le dépôt privé), cette automatisation le publie dans
-# Releases (BINCIKE.apk + version.json, lue par l'application pour proposer la mise à jour), puis efface le dépôt
-# déposé de l'historique pour que ce dépôt reste léger.
+# Mode d'emploi (tout se fait sur le site GitHub, sans rien installer) :
+#   1. Sur la page d'accueil de ce dépôt : « Add file » > « Upload files ».
+#   2. Glissez l'APK (par exemple BINCIKE_v3.2.4-a1.apk, pris dans le dépôt privé, onglet Releases).
+#      Facultatif : ajoutez un fichier notes.txt (deux lignes sur ce qui change).
+#   3. « Commit changes ». C'est tout.
+# L'automatisation lit elle-même la version dans l'APK, vérifie qu'il est signé avec la MÊME clé que la version
+# déjà publiée et qu'il est plus récent, calcule taille et empreinte, crée la publication (BINCIKE.apk +
+# version.json, lus par l'application pour proposer la mise à jour), puis vide le dépôt pour qu'il reste léger.
+# Si une vérification échoue, rien n'est publié : la pastille de l'onglet « Actions » devient rouge et le
+# message explique pourquoi.
 on:
   push:
     branches: [main]
-    paths: ["publier/**"]
+    paths: ["**.apk", "**.APK"]
   workflow_dispatch:
+    inputs:
+      essai:
+        description: "Essai seulement (vérifie sans rien publier)"
+        type: boolean
+        default: true
 permissions:
   contents: write
 jobs:
@@ -14,23 +26,68 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Publication
+      - name: Vérifications et publication
         env:
           GH_TOKEN: ${{ github.token }}
+          ESSAI: ${{ inputs.essai || 'false' }}
         run: |
-          if [ ! -f publier/version.json ] || [ ! -f publier/BINCIKE.apk ]; then echo "Rien à publier"; exit 0; fi
-          V=$(python3 -c "import json;print(json.load(open('publier/version.json'))['version'])")
-          S=$(python3 -c "import json;print(json.load(open('publier/version.json'))['sha256'])")
-          echo "$S  publier/BINCIKE.apk" | sha256sum -c -
-          N=$(python3 -c "import json;print(json.load(open('publier/version.json')).get('notes',''))")
+          set -eu
+          mapfile -t APKS < <(find . -path ./.git -prune -o -type f -iname '*.apk' -print)
+          if [ ${#APKS[@]} -eq 0 ]; then echo "Rien à publier (aucun fichier .apk)."; exit 0; fi
+          if [ ${#APKS[@]} -gt 1 ]; then echo "::error::Déposez UN SEUL fichier .apk à la fois. Trouvés : ${APKS[*]}"; exit 1; fi
+          APK="${APKS[0]}"; echo "APK déposé : $APK"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          BADGE=$("$BT/aapt2" dump badging "$APK" 2>/dev/null) || { echo "::error::Ce fichier n'est pas un APK lisible : rien n'est publié."; exit 1; }
+          INFO=$(printf '%s\n' "$BADGE" | grep -m1 '^package:' || true)
+          PAQ=$(echo "$INFO" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          CODE=$(echo "$INFO" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p")
+          V=$(echo "$INFO" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
+          echo "Application : $PAQ — version $V (code $CODE)"
+          [ "$PAQ" = "ne.assao.bincike" ] || { echo "::error::Ce n'est pas BINCIKE (paquet $PAQ). Rien n'est publié."; exit 1; }
+          case "$V" in *[Pp]lay*) echo "::error::C'est la version Google Play : elle ne se publie pas ici."; exit 1;; esac
+          { "$BT/apksigner" verify --print-certs "$APK" 2>/dev/null || true; } | awk '/SHA-256/{print $NF; exit}' > nouveau.txt
+          [ -s nouveau.txt ] || { echo "::error::APK non signé : rien n'est publié."; exit 1; }
+          mkdir -p ancien
+          if gh release download --repo "$GITHUB_REPOSITORY" -D ancien -p BINCIKE.apk -p version.json 2>/dev/null; then
+            { "$BT/apksigner" verify --print-certs ancien/BINCIKE.apk 2>/dev/null || true; } | awk '/SHA-256/{print $NF; exit}' > ancien.txt
+            if ! cmp -s nouveau.txt ancien.txt; then
+              echo "::error::Cet APK n'est pas signé avec la clé de BINCIKE (celle de la version déjà publiée). Les téléphones refuseraient la mise à jour : rien n'est publié."; exit 1; fi
+            CODE_ANCIEN=$(python3 -c "import json;print(json.load(open('ancien/version.json'))['code'])")
+            if [ "$CODE" -le "$CODE_ANCIEN" ]; then
+              echo "::error::Cet APK (code $CODE) n'est pas plus récent que celui déjà publié (code $CODE_ANCIEN) : rien n'est publié."; exit 1; fi
+            echo "Clé identique à la version publiée ; version plus récente ($CODE > $CODE_ANCIEN) : OK"
+          else
+            echo "Aucune version publiée auparavant : première publication."
+          fi
+          NOTES=""
+          NT=$(find . -path ./.git -prune -o -type f -iname 'notes*.txt' -print | head -1)
+          if [ -n "$NT" ]; then NOTES=$(tr '\r\n' '  ' < "$NT" | tr -s ' '); fi
+          if [ -z "$NOTES" ] && [ -f publier/version.json ]; then
+            NOTES=$(python3 -c "import json;print(json.load(open('publier/version.json')).get('notes',''))"); fi
+          [ -n "$NOTES" ] || NOTES="Version $V."
+          mkdir -p sortie && cp "$APK" sortie/BINCIKE.apk
+          V="$V" CODE="$CODE" NOTES="$NOTES" python3 - <<'FIN'
+          import hashlib, json, os
+          p = "sortie/BINCIKE.apk"
+          d = {"version": os.environ["V"], "code": int(os.environ["CODE"]), "apk": "BINCIKE.apk",
+               "taille": os.path.getsize(p), "sha256": hashlib.sha256(open(p, "rb").read()).hexdigest(),
+               "notes": os.environ["NOTES"].strip()}
+          json.dump(d, open("sortie/version.json", "w", encoding="utf-8"), ensure_ascii=False)
+          print(json.dumps(d, ensure_ascii=False, indent=1))
+          FIN
+          if [ "$ESSAI" = "true" ]; then echo "ESSAI : tout est bon, mais rien n'est publié."; exit 0; fi
           gh release delete "android-v$V" -y --cleanup-tag 2>/dev/null || true
-          gh release create "android-v$V" publier/BINCIKE.apk publier/version.json --latest \
+          gh release create "android-v$V" sortie/BINCIKE.apk sortie/version.json --latest \
             --title "BINCIKE $V pour Android" \
-            --notes "Téléchargez BINCIKE.apk et ouvrez-le sur le téléphone (Android 7 ou plus). $N"
+            --notes "Téléchargez BINCIKE.apk et ouvrez-le sur le téléphone (Android 7 ou plus). $NOTES"
+          echo "Publié : https://github.com/$GITHUB_REPOSITORY/releases/tag/android-v$V"
       - name: Nettoyage (le dépôt garde seulement le README et cette automatisation)
+        # Toujours, même en cas de refus : le dépôt redevient propre et l'on peut redéposer tout de suite.
+        if: ${{ always() && inputs.essai != true }}
         run: |
           git config user.name "BINCIKE" && git config user.email "bincike@users.noreply.github.com"
           git checkout --orphan propre
-          git rm -rq --cached publier && rm -rf publier
+          git rm -rq --cached .
+          git add README.md .github
           git commit -qm "Dépôt de téléchargement de BINCIKE (les APK sont dans Releases)"
           git push -f origin propre:main
