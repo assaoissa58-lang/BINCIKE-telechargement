@@ -111,13 +111,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release delete "${{ github.event.release.tag_name }}" --repo "$GITHUB_REPOSITORY" -y --cleanup-tag || true
-      - name: Nettoyage (le dépôt garde seulement le README et cette automatisation)
+      - name: Nettoyage (le dépôt garde seulement README, CONFIDENTIALITE et cette automatisation)
         # Toujours, même en cas de refus : le dépôt redevient propre et l'on peut redéposer tout de suite.
         if: ${{ always() && github.event_name == 'push' }}
         run: |
           git config user.name "BINCIKE" && git config user.email "bincike@users.noreply.github.com"
           git checkout --orphan propre
           git rm -rq --cached .
-          git add README.md .github
+          git add README.md CONFIDENTIALITE.md .github
           git commit -qm "Dépôt de téléchargement de BINCIKE (les APK sont dans Releases)"
           git push -f origin propre:main

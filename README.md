@@ -13,3 +13,6 @@ Quand le téléphone a Internet, BINCIKE vérifie seul s'il existe une nouvelle 
 « Télécharger et installer ». Vos projets sont gardés.
 
 Usage personnel ou non commercial : gratuit. Usage commercial : autorisation écrite de l'auteur.
+
+## Confidentialité
+BINCIKE n'envoie aucune donnée à l'auteur ni à un tiers : voir [CONFIDENTIALITE.md](CONFIDENTIALITE.md).
