@@ -1,0 +1,123 @@
+name: Publier une version de BINCIKE
+# Mode d'emploi (tout se fait sur le site GitHub, sans rien installer) :
+#   1. Dans ce dépôt : « Releases » > « Draft a new release » (ou « Create a new release »).
+#   2. « Choose a tag » : tapez depot puis « Create new tag ». Titre : ce que vous voulez.
+#      Description : deux lignes sur ce qui change (elles seront montrées dans l'application).
+#   3. Glissez l'APK dans le cadre du bas (par exemple BINCIKE_v3.2.4-a1.apk, pris dans le dépôt privé,
+#      onglet Releases). Attendez la fin du chargement, puis « Publish release ».
+# L'automatisation lit elle-même la version dans l'APK, vérifie qu'il est signé avec la MÊME clé que la version
+# déjà publiée et qu'il est plus récent, calcule taille et empreinte, crée la vraie publication android-vX
+# (BINCIKE.apk + version.json, lus par l'application pour proposer la mise à jour) et efface votre dépôt « depot ».
+# Si une vérification échoue, rien n'est publié : la pastille de l'onglet « Actions » devient rouge, le message
+# explique pourquoi, et votre dépôt « depot » est effacé pour que vous puissiez recommencer.
+# (Le site GitHub refuse les fichiers de plus de 25 Mo dans « Add file » : c'est pourquoi on passe par Releases.)
+# Autre voie, pour l'ordinateur de fabrication : déposer publier/BINCIKE.apk (+ version.json) par git.
+on:
+  release:
+    types: [published]
+  push:
+    branches: [main]
+    paths: ["**.apk", "**.APK"]
+  workflow_dispatch:
+    inputs:
+      depuis:
+        description: "Prendre l'APK dans cette publication existante (nom du tag), au lieu du dépôt"
+        type: string
+        default: ""
+      essai:
+        description: "Essai seulement (vérifie sans rien publier)"
+        type: boolean
+        default: true
+permissions:
+  contents: write
+jobs:
+  publier:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Vérifications et publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ESSAI: ${{ inputs.essai || 'false' }}
+          DEPOT: ${{ github.event.release.tag_name || inputs.depuis || '' }}
+          CORPS: ${{ github.event.release.body || '' }}
+        run: |
+          set -eu
+          if [ -n "$DEPOT" ]; then
+            if [ "${{ github.event_name }}" = "release" ]; then case "$DEPOT" in android-v*)
+              echo "::error::Nommez le tag de dépôt « depot » (les noms android-v… sont réservés à l'automatisation). Supprimez cette publication et recommencez."; exit 1;; esac; fi
+            mkdir -p depot && gh release download "$DEPOT" --repo "$GITHUB_REPOSITORY" -D depot -p '*.apk' -p '*.APK' 2>/dev/null || true
+            if [ -n "$CORPS" ]; then printf '%s' "$CORPS" > depot/notes.txt; fi
+            mapfile -t APKS < <(find depot -type f -iname '*.apk')
+          else
+            mapfile -t APKS < <(find . -path ./.git -prune -o -type f -iname '*.apk' -print)
+          fi
+          if [ ${#APKS[@]} -eq 0 ]; then
+            if [ -n "$DEPOT" ]; then echo "::error::Aucun fichier .apk joint à la publication « $DEPOT » (attendez la fin du chargement avant « Publish release »)."; exit 1; fi
+            echo "Rien à publier (aucun fichier .apk)."; exit 0; fi
+          if [ ${#APKS[@]} -gt 1 ]; then echo "::error::Déposez UN SEUL fichier .apk à la fois. Trouvés : ${APKS[*]}"; exit 1; fi
+          APK="${APKS[0]}"; echo "APK déposé : $APK"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          BADGE=$("$BT/aapt2" dump badging "$APK" 2>/dev/null) || { echo "::error::Ce fichier n'est pas un APK lisible : rien n'est publié."; exit 1; }
+          INFO=$(printf '%s\n' "$BADGE" | grep -m1 '^package:' || true)
+          PAQ=$(echo "$INFO" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          CODE=$(echo "$INFO" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p")
+          V=$(echo "$INFO" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
+          echo "Application : $PAQ — version $V (code $CODE)"
+          [ "$PAQ" = "ne.assao.bincike" ] || { echo "::error::Ce n'est pas BINCIKE (paquet $PAQ). Rien n'est publié."; exit 1; }
+          case "$V" in *[Pp]lay*) echo "::error::C'est la version Google Play : elle ne se publie pas ici."; exit 1;; esac
+          { "$BT/apksigner" verify --print-certs "$APK" 2>/dev/null || true; } | awk '/SHA-256/{print $NF; exit}' > nouveau.txt
+          [ -s nouveau.txt ] || { echo "::error::APK non signé : rien n'est publié."; exit 1; }
+          mkdir -p ancien
+          TAG_ANCIEN=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '[.[]|select(.tag_name|startswith("android-v"))|select(.draft|not)][0].tag_name // ""')
+          if [ -n "$TAG_ANCIEN" ]; then
+            echo "Version déjà publiée : $TAG_ANCIEN"
+            gh release download "$TAG_ANCIEN" --repo "$GITHUB_REPOSITORY" -D ancien -p BINCIKE.apk -p version.json \
+              || { echo "::error::Impossible de lire la version déjà publiée ($TAG_ANCIEN) pour comparer : rien n'est publié."; exit 1; }
+            { "$BT/apksigner" verify --print-certs ancien/BINCIKE.apk 2>/dev/null || true; } | awk '/SHA-256/{print $NF; exit}' > ancien.txt
+            if ! cmp -s nouveau.txt ancien.txt; then
+              echo "::error::Cet APK n'est pas signé avec la clé de BINCIKE (celle de la version déjà publiée). Les téléphones refuseraient la mise à jour : rien n'est publié."; exit 1; fi
+            CODE_ANCIEN=$(python3 -c "import json;print(json.load(open('ancien/version.json'))['code'])")
+            if [ "$CODE" -le "$CODE_ANCIEN" ]; then
+              echo "::error::Cet APK (code $CODE) n'est pas plus récent que celui déjà publié (code $CODE_ANCIEN) : rien n'est publié."; exit 1; fi
+            echo "Clé identique à la version publiée ; version plus récente ($CODE > $CODE_ANCIEN) : OK"
+          else
+            echo "Aucune version publiée auparavant : première publication."
+          fi
+          NOTES=""
+          NT=$(ls depot/notes.txt 2>/dev/null || find . -path ./.git -prune -o -type f -iname 'notes*.txt' -print | head -1)
+          if [ -n "$NT" ]; then NOTES=$(tr '\r\n' '  ' < "$NT" | tr -s ' '); fi
+          if [ -z "$NOTES" ] && [ -f publier/version.json ]; then
+            NOTES=$(python3 -c "import json;print(json.load(open('publier/version.json')).get('notes',''))"); fi
+          [ -n "$NOTES" ] || NOTES="Version $V."
+          mkdir -p sortie && cp "$APK" sortie/BINCIKE.apk
+          V="$V" CODE="$CODE" NOTES="$NOTES" python3 - <<'FIN'
+          import hashlib, json, os
+          p = "sortie/BINCIKE.apk"
+          d = {"version": os.environ["V"], "code": int(os.environ["CODE"]), "apk": "BINCIKE.apk",
+               "taille": os.path.getsize(p), "sha256": hashlib.sha256(open(p, "rb").read()).hexdigest(),
+               "notes": os.environ["NOTES"].strip()}
+          json.dump(d, open("sortie/version.json", "w", encoding="utf-8"), ensure_ascii=False)
+          print(json.dumps(d, ensure_ascii=False, indent=1))
+          FIN
+          if [ "$ESSAI" = "true" ]; then echo "ESSAI : tout est bon, mais rien n'est publié."; exit 0; fi
+          gh release delete "android-v$V" -y --cleanup-tag 2>/dev/null || true
+          gh release create "android-v$V" sortie/BINCIKE.apk sortie/version.json --latest \
+            --title "BINCIKE $V pour Android" \
+            --notes "Téléchargez BINCIKE.apk et ouvrez-le sur le téléphone (Android 7 ou plus). $NOTES"
+          echo "Publié : https://github.com/$GITHUB_REPOSITORY/releases/tag/android-v$V"
+      - name: Effacer la publication de dépôt (« depot »), réussie ou refusée
+        if: ${{ always() && github.event_name == 'release' && !startsWith(github.event.release.tag_name, 'android-v') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release delete "${{ github.event.release.tag_name }}" --repo "$GITHUB_REPOSITORY" -y --cleanup-tag || true
+      - name: Nettoyage (le dépôt garde seulement README, CONFIDENTIALITE et cette automatisation)
+        # Toujours, même en cas de refus : le dépôt redevient propre et l'on peut redéposer tout de suite.
+        if: ${{ always() && github.event_name == 'push' }}
+        run: |
+          git config user.name "BINCIKE" && git config user.email "bincike@users.noreply.github.com"
+          git checkout --orphan propre
+          git rm -rq --cached .
+          git add README.md CONFIDENTIALITE.md .github
+          git commit -qm "Dépôt de téléchargement de BINCIKE (les APK sont dans Releases)"
+          git push -f origin propre:main
